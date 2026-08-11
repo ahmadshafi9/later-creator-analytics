@@ -90,6 +90,34 @@ top performers. Both sort directions specify `NULLS LAST` explicitly.
 
 ---
 
+## D4 — A metric contains a negative value
+
+**Chosen:** a negative metric is treated as unknown — not a measurement — exactly
+like `null` under D1. It contributes `0` to the post's engagement sum, and because
+the numerator is then incomplete the post is excluded from the engagement-rate
+mean. The post's other, valid metrics are still counted.
+
+**Evidence:** 9 posts carry a negative `likes` value; no other metric is ever
+negative. Each sits on a post with genuine engagement elsewhere — `po_001915` has
+`likes = -267` alongside `comments = 415` and `saves = 808`. They read as bad
+upstream corrections applied to real posts, not as real counts.
+
+**Alternative considered:** clamp the negative to `0`.
+
+**Why rejected:** clamping and excluding both add `0` to the sum, but they differ
+for the rate. Clamping makes the numerator look *complete*, so a rate would be
+computed from a count we know is missing its real `likes`, understating it.
+Treating the negative as unknown keeps the rate honest (`null`) and collapses to a
+single rule shared with D1 — one `isUsableMetric` predicate (`value >= 0`, false
+for both `null` and negatives) governs both cases.
+
+**Alternative considered:** keep the negative value as-is.
+
+**Why rejected:** a negative engagement count is not meaningful and would pull
+`totalEngagements` below the real, observed engagement on the post.
+
+---
+
 ## What I initially got wrong
 
 My first rule for `follower_count_at_post = 0` was to record an engagement rate
@@ -105,3 +133,79 @@ that neither yields a computable ratio.
 
 I changed the rule to exclude both cases from the mean, which then forced the
 `null` outcome in D3 for consistency.
+
+---
+
+# Level 2 — storage and query decisions
+
+The engagement rules above are unchanged. These decisions concern moving the data
+into Postgres and computing the endpoints in SQL.
+
+## D5 — Deleted posts are stored, not dropped at load
+
+**Chosen:** deleted posts (43) are loaded with `deleted_at` set and excluded from
+every aggregate at read time (`WHERE deleted_at IS NULL`).
+
+**Alternative considered:** filter them out during load so the table holds only
+live posts.
+
+**Why rejected:** the table should reflect what the source contains. Keeping the
+deleted rows preserves auditability — "why is this post missing from totals?" is
+answerable from the database — while one predicate per query enforces the
+definition that deleted posts count toward nothing.
+
+## D6 — Orphan posts are quarantined before insert
+
+**Chosen:** posts whose `creator_id` matches no creator (5) are dropped by the
+loader and reported, never inserted. A foreign key
+(`posts.creator_id REFERENCES creators(id)`) guarantees the invariant.
+
+**Why:** an orphan post cannot be attributed to a creator; inserting it would
+either violate the FK or silently distort per-creator results. Reporting the
+count at load keeps the drop visible rather than silent.
+
+## D7 — Metric columns allow nulls and negatives (no `CHECK`)
+
+**Chosen:** `likes`, `comments`, `saves`, `shares`, `video_views`,
+`follower_count(_at_post)` are plain nullable integers with no `>= 0` constraint.
+
+**Why:** the data legitimately contains `null` (unknown) and negative values (D4).
+A non-negative `CHECK` would reject the load. The storage layer holds the data
+faithfully; D1/D4 decide how to read it.
+
+## D8 — Dedup at load, idempotency via `ON CONFLICT`
+
+**Chosen:** duplicate `post_id`s are collapsed before insert using the same
+`dedupePosts` rule as Level 1 (latest `fetched_at` wins, deletion sticky), so the
+table holds one row per `post_id`. Re-running the loader upserts on the primary
+key (`ON CONFLICT (post_id) DO UPDATE`), so a second run changes no row counts —
+verified: `300 creators / 7761 posts` on both runs.
+
+**Alternative considered:** insert every snapshot and dedup in each query.
+
+**Why rejected:** that pushes the "latest snapshot + sticky delete" logic into a
+window function on every read. Doing it once at load keeps the query SQL simple
+and the rule in a single place.
+
+## D9 — Timestamps as `timestamptz` (UTC on read)
+
+**Chosen:** `published_at`, `fetched_at`, `created_at` are `timestamptz`.
+`published_at` carries mixed offsets in the source (`-08:00`, `+09:00`, `Z`);
+`timestamptz` stores the instant, so `ORDER BY published_at` is chronological, not
+lexicographical.
+
+**Consequence:** responses serialise timestamps in UTC (`...Z`) rather than the
+original local offset. Same instant, different representation — noted here in case
+the original string is expected.
+
+## D10 — Aggregation and paging run in SQL, with a parity check
+
+**Chosen:** `postCount` / `totalEngagements` / `engagementRate` and all
+filter/sort/paginate happen in one SQL query per endpoint (`src/repo.ts`); the
+full dataset is never pulled into JavaScript to be sliced.
+
+**Verification:** the rules now exist twice — TypeScript (`stats.ts`, unit-tested)
+and SQL (the `stats` CTE). A one-off parity check across all 300 creators
+confirmed the two agree exactly (0 mismatches on all three figures). Sorting uses
+`NULLS LAST` in both directions with `id` as tiebreak (see D3), matching Level 1
+and keeping paging deterministic since handles are not unique.

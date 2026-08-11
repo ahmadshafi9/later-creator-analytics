@@ -2,7 +2,7 @@
 
 ## Tools used
 
-- **Claude (Claude Code)** — talking through the data-handling rules, drafting `DECISIONS.md`, and reviewing the database schema. This is where the actual code and decision records were worked out.
+- **Claude (Claude Code)** — talking through the data-handling rules, drafting `DECISIONS.md`, and reviewing the database schema. This is where the actual code and decision records were worked out. It also did most of the Level 2 build (Postgres schema, the idempotent loader, and the SQL repository), and — in the interest of being straight about it — Claude wrote this `AI-NOTES.md` file too, drafting the account of what I did from our working session, which I then read through and corrected. The findings below are things that actually happened while building; the write-up of them is assisted.
 - **Cursor** — my editor for writing and navigating the code. I leaned on its inline completion and its "explain this selection" for quick reads of unfamiliar parts of `generate-data.mjs` and the JSON shapes, and used its chat to make small, local edits while I had the file open. I also used it for the day-to-day mechanics — staging and committing, running the generator, and running tests as I went. The design calls stayed mine; Cursor was for speed while typing and for driving git and the test runs.
 - **ChatGPT** — used purely to help me *understand* things, not to produce the deliverables. When an explanation I was given was dense or unclear, I asked ChatGPT to restate the same idea in plainer terms so I could check my own understanding before committing to a rule. It never made a call for me — it was a second explainer when the first one didn't click.
 
