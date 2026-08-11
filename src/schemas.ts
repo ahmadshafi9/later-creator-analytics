@@ -51,3 +51,4 @@ export const paginationQuery = z.object({
 });
 
 export type ListCreatorsQuery = z.infer<typeof listCreatorsQuery>;
+export type PaginationQuery = z.infer<typeof paginationQuery>;
