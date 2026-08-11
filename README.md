@@ -83,6 +83,32 @@ Invalid input returns `400` with a body explaining what was wrong; unknown
 creator ids return `404`. Response bodies never contain `NaN`, `Infinity`, or
 `undefined`.
 
+## Endpoints (Level 3)
+
+### `GET /creators/:id/timeseries?from=&to=&bucket=day|week`
+
+Engagement grouped into UTC buckets between `from` and `to` (both required,
+`YYYY-MM-DD`). `bucket` defaults to `day`; `week` is ISO (Monday-start). **Every
+bucket in the range is present, including days with no posts (`engagements: 0`)** —
+the gap-fill is done in SQL with `generate_series`. `404` if the id is unknown.
+Response: `{ data: [{ date, engagements }], from, to, bucket }`.
+
+### `GET /creators/top?metric=&limit=&minPosts=`
+
+Ranking. `metric` ∈ `engagementRate` (default) \| `totalEngagements` \|
+`postCount` \| `followers`; `limit` defaults to `10` (capped `100`); `minPosts`
+defaults to `1`. Tie-break: metric desc, then `postCount` desc, then `id`. Creators
+with no computable `engagementRate` are excluded from that ranking. See DECISIONS.md
+(L3b) for the tie-break rationale and the small-sample answer.
+
+### `GET /creators?cursor=…` (keyset pagination)
+
+Passing `cursor` switches `/creators` into keyset mode, ordered by `id`. Start with
+an empty cursor (`?cursor=`) and follow `nextCursor` until it is `null`. The
+`platform` / `minFollowers` filters still apply; `sort`/`dir`/`page` do not (keyset
+orders by the key it seeks on). Response: `{ data, pageSize, nextCursor }`. See
+DECISIONS.md (L3c) for why this avoids the row-skip/duplicate bugs of `OFFSET`.
+
 ## How the numbers are computed
 
 All engagement rules live in `src/stats.ts`. The non-obvious decisions (null vs.
@@ -122,7 +148,61 @@ every row upserts on its primary key.
   and aggregation for the Level 1 endpoints run in SQL — the full dataset is
   never pulled into JavaScript to be sliced. Verified: loader run twice yields
   identical row counts, and SQL vs. in-memory parity holds for all 300 creators.
-- **Level 3 / Level 4: not started.**
+- **Level 3 — Depth: four items, all in SQL and tested.**
+  - *Index + `EXPLAIN ANALYZE`* — a partial composite index removes a Sort node
+    from the posts query (before/after plans in DECISIONS.md L3a).
+  - *Timeseries* — gap-filled day/week buckets, UTC (L3 endpoints above).
+  - *Ranking* `/creators/top` — documented tie-break and small-sample rule (L3b).
+  - *Cursor pagination* — keyset by id, with the offset-drift writeup (L3c).
+- **Level 4 — Open: answered below.**
+
+## Level 4 — written answers
+
+### 1. Scaling to 100M posts and 2M creators
+
+**`GET /creators` breaks first**, and the specific failure is **query time driving
+p99 latency**, not response size or memory.
+
+Each call to `/creators` runs the `stats` CTE, which `LEFT JOIN`s *every live post*
+to its creator, groups by creator, and computes three aggregates — then filters,
+sorts, and takes a page of 25. At 7.8K posts that is trivial. At 100M posts it is a
+full aggregation over the whole posts table on every request: hundreds of millions
+of rows scanned and hash-aggregated into 2M groups to return 25. No index on
+`posts` helps, because the work is the aggregation itself, not row lookup. Sorting
+by `engagementRate` — a *computed* column — cannot use an index at all, so the 2M
+grouped rows are sorted in full before the `LIMIT`. Under concurrency the CPU and
+memory for those hash-aggregates queue, and the slowest 1% of requests (p99) fall
+off a cliff while the median may still look acceptable.
+
+Response size and memory on the API side stay flat — it is always one page of 25 —
+so they are not the bottleneck. The database-side aggregate is. The other endpoints
+degrade more gracefully: `/creators/:id/posts` is already index-backed keyset-style
+work over one creator, and the timeseries touches only one creator's rows in a date
+range. It is the *fleet-wide aggregate per request* that does not survive the jump.
+
+### 2. Precomputing creator engagement
+
+I would precompute exactly the three per-creator figures the `stats` CTE derives —
+`postCount`, `totalEngagements`, and `engagementRate` — into a `creator_stats`
+table keyed by `creator_id`, so `/creators` becomes a filter/sort/paginate over
+2M pre-aggregated rows (indexable, including on `engagementRate`) instead of an
+aggregate over 100M posts. That directly removes the bottleneck from question 1.
+
+**Keeping it current:** maintain the rollup incrementally. A post insert/update/
+delete adjusts only its creator's row — cheap, since engagements is a running sum
+and the rate is `sum(rate)/count(rate)` maintainable from two stored accumulators.
+The honest tradeoff is that the rate is a mean of per-post rates (not a ratio of
+sums), so it needs `rate_sum` and `rate_count` columns to update incrementally
+rather than being recomputed. A periodic full refresh (or a trigger/CDC pipeline)
+backstops drift.
+
+**What a user notices while stale:** a creator's newest posts may not yet be
+reflected — their `postCount` and rate lag by the refresh interval. That is
+acceptable for an analytics view (account managers reason over weeks, not seconds)
+as long as the staleness is bounded and, ideally, surfaced (e.g. an `as_of`
+timestamp). The failure to avoid is a *silently* stale value that a user mistakes
+for live — so the contract should state the freshness window rather than imply
+real-time.
 
 ## Project layout
 
