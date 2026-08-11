@@ -17,7 +17,7 @@
 
 import { query } from './db.js';
 import type { Creator, Post } from './types.js';
-import type { ListCreatorsQuery, PaginationQuery, TimeseriesQuery, TopQuery } from './schemas.js';
+import type { ListCreatorsQuery, PaginationQuery, TopQuery } from './schemas.js';
 
 /** Per-post engagement (D1/D4): sum of the non-negative likes/comments/saves. */
 const POST_ENGAGEMENTS = `
@@ -104,26 +104,37 @@ const TOP_METRIC_EXPR: Record<TopQuery['metric'], string> = {
 /**
  * Ranking for GET /creators/top. Orders by the requested metric, descending.
  *
- * Tie-break (documented in DECISIONS.md): after the metric, more posts wins
- * (postCount DESC) as the larger, more trustworthy sample, then id ASC so the
- * result is fully deterministic. `minPosts` (default 1) keeps a creator with a
- * tiny sample from topping the rate ranking on a single lucky post; set
- * minPosts=0 to allow them.
+ * Tie-break (see DECISIONS.md L3b): metric, then postCount DESC (a bigger sample
+ * wins the tie), then id ASC so the order is fully deterministic.
  *
- * For engagementRate, creators with no computable rate (D3) are excluded rather
- * than sorted last — an unmeasurable creator is not a ranked one.
+ * `minPosts` applies only to `engagementRate`, because that metric is a mean and
+ * a two-post creator can top it on one lucky post. The absolute metrics
+ * (followers, postCount, totalEngagements) are not averages, so filtering them by
+ * post count would make no sense — a big-following creator who rarely posts still
+ * belongs in a followers ranking. For engagementRate, creators with no computable
+ * rate (D3) are also excluded — an unmeasurable creator is not a ranked one.
  */
 export async function topCreators(q: TopQuery): Promise<CreatorRow[]> {
   const metricExpr = TOP_METRIC_EXPR[q.metric];
-  const nullFilter = q.metric === 'engagementRate' ? 'AND "engagementRate" IS NOT NULL' : '';
+
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+  if (q.metric === 'engagementRate') {
+    params.push(q.minPosts);
+    conditions.push(`"postCount" >= $${params.length}`);
+    conditions.push(`"engagementRate" IS NOT NULL`);
+  }
+  params.push(q.limit);
+  const limitParam = `$${params.length}`;
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
 
   const { rows } = await query<CreatorRow>(
     `${STATS_CTE}
      SELECT * FROM stats
-     WHERE "postCount" >= $1 ${nullFilter}
+     ${where}
      ORDER BY ${metricExpr} DESC NULLS LAST, "postCount" DESC, id ASC
-     LIMIT $2`,
-    [q.minPosts, q.limit],
+     LIMIT ${limitParam}`,
+    params,
   );
   return rows;
 }
@@ -174,29 +185,49 @@ export async function listCreatorsCursor(q: ListCreatorsQuery): Promise<CursorPa
   return { data, nextCursor };
 }
 
-/** Returns null when the creator id is unknown, so the route can answer 404. */
+type PostPageRow = { creator_exists: number; total: number } & {
+  [K in keyof Post]: Post[K] | null;
+};
+
+/**
+ * One query, one round trip. It always returns at least one row (the anchor),
+ * carrying whether the creator exists and the total live-post count, plus the
+ * requested page of posts via a lateral join. This lets us tell three cases apart
+ * without a second existence query:
+ *   - creator unknown        -> creator_exists = 0            -> route 404s
+ *   - creator, no posts / page past the end -> one anchor row, no post rows -> []
+ *   - creator with posts      -> one row per post on the page
+ *
+ * Returns null when the creator id is unknown.
+ */
 export async function getCreatorPosts(
   id: string,
   q: PaginationQuery,
 ): Promise<{ data: Post[]; total: number } | null> {
-  const exists = await query<{ one: number }>(`SELECT 1 AS one FROM creators WHERE id = $1`, [id]);
-  if (exists.rowCount === 0) return null;
-
   const offset = (q.page - 1) * q.pageSize;
-  const { rows } = await query<Post & { full_count: number }>(
-    `SELECT post_id, creator_id, platform, media_type, caption,
-            published_at, fetched_at, likes, comments, saves, shares,
-            video_views, follower_count_at_post, deleted_at,
-            COUNT(*) OVER()::int AS full_count
-     FROM posts
-     WHERE creator_id = $1 AND deleted_at IS NULL
-     ORDER BY published_at DESC, post_id ASC
-     LIMIT $2 OFFSET $3`,
+  const { rows } = await query<PostPageRow>(
+    `WITH c AS (SELECT id FROM creators WHERE id = $1),
+     live AS (
+       SELECT p.* FROM posts p JOIN c ON p.creator_id = c.id WHERE p.deleted_at IS NULL
+     )
+     SELECT (SELECT count(*) FROM c)::int    AS creator_exists,
+            (SELECT count(*) FROM live)::int AS total,
+            page.post_id, page.creator_id, page.platform, page.media_type, page.caption,
+            page.published_at, page.fetched_at, page.likes, page.comments, page.saves,
+            page.shares, page.video_views, page.follower_count_at_post, page.deleted_at
+     FROM (SELECT 1) anchor
+     LEFT JOIN LATERAL (
+       SELECT * FROM live ORDER BY published_at DESC, post_id ASC LIMIT $2 OFFSET $3
+     ) page ON true`,
     [id, q.pageSize, offset],
   );
 
-  const total = rows.length > 0 ? rows[0].full_count : 0;
-  return { data: rows.map(stripCount) as Post[], total };
+  if (rows[0].creator_exists === 0) return null;
+  const total = rows[0].total;
+  const data = rows
+    .filter((r) => r.post_id !== null)
+    .map(({ creator_exists: _e, total: _t, ...post }) => post as Post);
+  return { data, total };
 }
 
 export interface TimeseriesBucket {
@@ -204,27 +235,34 @@ export interface TimeseriesBucket {
   engagements: number;
 }
 
+/** A from/to/bucket already resolved and range-checked by the route. */
+export interface ResolvedTimeseries {
+  from: string;
+  to: string;
+  bucket: 'day' | 'week';
+}
+
+type TimeseriesRow = { creator_exists: number } & TimeseriesBucket;
+
 /**
  * Engagement grouped into UTC day or week buckets between `from` and `to`,
- * inclusive. Every bucket in the range appears even with no posts (engagements
- * 0): a left join from generate_series onto the aggregated posts fills the gaps
- * in SQL, so the caller never has to stitch missing days. Weeks are ISO
- * (Monday-start), the unit Postgres date_trunc('week', ...) uses.
+ * inclusive. Every bucket appears even with no posts (engagements 0): a left join
+ * from generate_series onto the aggregated posts fills the gaps in SQL. Weeks are
+ * ISO (Monday-start), the unit Postgres date_trunc('week', ...) uses.
  *
- * Returns null when the creator id is unknown (route answers 404).
+ * One query: creator existence rides on every bucket row, so no separate lookup
+ * is needed. Returns null when the creator id is unknown (route answers 404).
  */
 export async function getCreatorTimeseries(
   id: string,
-  q: TimeseriesQuery,
+  q: ResolvedTimeseries,
 ): Promise<TimeseriesBucket[] | null> {
-  const exists = await query<{ one: number }>(`SELECT 1 AS one FROM creators WHERE id = $1`, [id]);
-  if (exists.rowCount === 0) return null;
-
   const unit = q.bucket; // 'day' | 'week' — validated enum, safe to interpolate
   const step = q.bucket === 'week' ? '1 week' : '1 day';
 
-  const { rows } = await query<TimeseriesBucket>(
-    `WITH params AS (SELECT $2::date AS from_d, $3::date AS to_d),
+  const { rows } = await query<TimeseriesRow>(
+    `WITH c AS (SELECT id FROM creators WHERE id = $1),
+     params AS (SELECT $2::date AS from_d, $3::date AS to_d),
      buckets AS (
        SELECT generate_series(
          date_trunc('${unit}', (SELECT from_d FROM params)::timestamp),
@@ -242,12 +280,15 @@ export async function getCreatorTimeseries(
          AND (p.published_at AT TIME ZONE 'UTC') <  params.to_d + interval '1 day'
        GROUP BY 1
      )
-     SELECT to_char(b.bucket, 'YYYY-MM-DD') AS date,
+     SELECT (SELECT count(*) FROM c)::int AS creator_exists,
+            to_char(b.bucket, 'YYYY-MM-DD') AS date,
             COALESCE(e.engagements, 0)::int AS engagements
      FROM buckets b
      LEFT JOIN eng e ON e.bucket = b.bucket
      ORDER BY b.bucket`,
     [id, q.from, q.to],
   );
-  return rows;
+
+  if (rows.length === 0 || rows[0].creator_exists === 0) return null;
+  return rows.map(({ date, engagements }) => ({ date, engagements }));
 }
