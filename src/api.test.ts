@@ -155,4 +155,26 @@ describe.skipIf(!dbUp)('API over Postgres', () => {
       expect((await get('/creators/top?metric=vibes')).statusCode).toBe(400);
     });
   });
+
+  describe('cursor pagination (Level 3)', () => {
+    it('walks every creator exactly once, in id order, with no drift', async () => {
+      const seen: string[] = [];
+      let cursor = '';
+      for (let i = 0; i < 20; i++) {
+        const body = (await get(`/creators?cursor=${cursor}&pageSize=100`)).json();
+        for (const c of body.data) seen.push(c.id);
+        if (!body.nextCursor) break;
+        cursor = encodeURIComponent(body.nextCursor);
+      }
+      expect(seen).toHaveLength(300); // none skipped
+      expect(new Set(seen).size).toBe(300); // none returned twice
+      expect(seen).toEqual([...seen].sort()); // ordered by id
+    });
+
+    it('applies filters in cursor mode and reports a nextCursor field', async () => {
+      const body = (await get('/creators?cursor=&pageSize=50&platform=tiktok')).json();
+      expect(body.data.every((c: { platform: string }) => c.platform === 'tiktok')).toBe(true);
+      expect(body).toHaveProperty('nextCursor');
+    });
+  });
 });

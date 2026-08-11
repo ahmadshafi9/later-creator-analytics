@@ -286,3 +286,35 @@ parameter rather than a hard-coded floor because the right threshold depends on 
 question — a brand hunting rising micro-creators genuinely wants the small-sample
 tail, and can pass `minPosts=0` to get it. The default is deliberately permissive
 so nothing is hidden silently; the decision is surfaced, not buried.
+
+## L3c — Cursor pagination and what offset gets wrong
+
+`GET /creators` supports keyset pagination alongside offset. Supplying a `cursor`
+(empty string for the first page) switches modes: rows are ordered by the unique,
+stable `id`, the next page is `WHERE id > :cursor LIMIT :pageSize`, and the
+response carries a `nextCursor` (the last id, base64url) until it is `null`.
+Verified: walking the whole set at `pageSize=100` yields all 300 creators, each
+exactly once, in id order.
+
+**The failure offset has, concretely.** Offset paging is `ORDER BY id LIMIT 25
+OFFSET 25*(page-1)`. It numbers rows by position, and positions move when the set
+changes between requests.
+
+- *A row returned twice.* Client reads page 1 — `cr_0001 ... cr_0025`. Before it
+  asks for page 2, a creator is inserted whose id sorts inside that range (say
+  `cr_0004a`). Every later row shifts down one position. `cr_0025`, which was
+  position 25, is now position 26 — and page 2 (`OFFSET 25`) returns it a second
+  time.
+- *A row missed entirely.* Same setup, but a page-1 creator (`cr_0004`) is deleted
+  instead. Every later row shifts up one. `cr_0026`, previously position 26, moves
+  into position 25 — inside page 1, which the client already read — so page 2
+  (`OFFSET 25`) begins at the old position 27 and `cr_0026` is never returned.
+
+Keyset does not have this failure because it seeks by value, not position: page 2
+asks for `id > 'cr_0025'`. An insert or delete among the already-seen ids cannot
+shift that boundary, so no unseen row is skipped and no seen row reappears.
+
+**Cost:** keyset can only order by the key it seeks on, so this mode orders by
+`id` and ignores `sort`/`dir`/`page`. Offset mode is kept for the arbitrary-sort
+list endpoint; cursor mode is the right tool when a client pages straight through a
+changing set.

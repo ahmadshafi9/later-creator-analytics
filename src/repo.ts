@@ -136,6 +136,44 @@ export async function getCreator(id: string): Promise<CreatorRow | null> {
   return rows[0] ?? null;
 }
 
+export interface CursorPage {
+  data: CreatorRow[];
+  nextCursor: string | null;
+}
+
+/**
+ * Keyset pagination over /creators, ordered by the unique, stable `id`. The
+ * cursor is the last id seen (base64url), and the next page is `id > cursor` —
+ * so rows inserted or deleted outside the window never shift it, and no row is
+ * skipped or returned twice (the failure mode of OFFSET; see DECISIONS.md).
+ *
+ * The platform / minFollowers filters still apply. sort/dir/page are ignored in
+ * this mode: keyset paging requires ordering by the same unique key it seeks on.
+ */
+export async function listCreatorsCursor(q: ListCreatorsQuery): Promise<CursorPage> {
+  const afterId = q.cursor ? Buffer.from(q.cursor, 'base64url').toString('utf8') : '';
+
+  // Fetch one extra row to learn whether a further page exists.
+  const { rows } = await query<CreatorRow>(
+    `${STATS_CTE}
+     SELECT * FROM stats
+     WHERE ($1::text IS NULL OR platform = $1)
+       AND ($2::int  IS NULL OR (follower_count IS NOT NULL AND follower_count >= $2))
+       AND id > $3
+     ORDER BY id ASC
+     LIMIT $4`,
+    [q.platform ?? null, q.minFollowers ?? null, afterId, q.pageSize + 1],
+  );
+
+  const hasMore = rows.length > q.pageSize;
+  const data = hasMore ? rows.slice(0, q.pageSize) : rows;
+  const nextCursor =
+    hasMore && data.length > 0
+      ? Buffer.from(data[data.length - 1].id, 'utf8').toString('base64url')
+      : null;
+  return { data, nextCursor };
+}
+
 /** Returns null when the creator id is unknown, so the route can answer 404. */
 export async function getCreatorPosts(
   id: string,

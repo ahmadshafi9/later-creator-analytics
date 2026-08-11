@@ -3,6 +3,7 @@ import { ZodError } from 'zod';
 import { listCreatorsQuery, paginationQuery, timeseriesQuery, topQuery } from './schemas.js';
 import {
   listCreators,
+  listCreatorsCursor,
   getCreator,
   getCreatorPosts,
   getCreatorTimeseries,
@@ -35,6 +36,11 @@ export function buildApp(): FastifyInstance {
 
   app.get('/creators', async (request) => {
     const q = listCreatorsQuery.parse(request.query);
+    // Keyset mode when a cursor is supplied; offset mode otherwise.
+    if (q.cursor !== undefined) {
+      const { data, nextCursor } = await listCreatorsCursor(q);
+      return { data, pageSize: q.pageSize, nextCursor };
+    }
     const { data, total } = await listCreators(q);
     return {
       data,

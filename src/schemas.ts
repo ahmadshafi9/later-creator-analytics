@@ -40,6 +40,13 @@ export const listCreatorsQuery = z.object({
     .refine((n) => n >= 1, 'pageSize must be 1 or greater')
     .transform((n) => Math.min(n, 100))
     .default(25),
+
+  // Presence switches /creators into keyset mode (ordered by id). Empty string
+  // starts at the first page; thereafter pass the nextCursor from the response.
+  cursor: z
+    .string()
+    .regex(/^[A-Za-z0-9_\-=]*$/, 'cursor must be a base64url token')
+    .optional(),
 });
 
 export const paginationQuery = z.object({
