@@ -41,5 +41,15 @@ CREATE TABLE IF NOT EXISTS posts (
   deleted_at             timestamptz
 );
 
--- The list/posts endpoints filter and join by creator_id.
+-- The list endpoint joins every post by creator_id for aggregation.
 CREATE INDEX IF NOT EXISTS posts_creator_id_idx ON posts (creator_id);
+
+-- Level 3: serves GET /creators/:id/posts. The column order matches the query's
+-- ORDER BY (published_at DESC, post_id ASC) within a creator, so Postgres can
+-- return rows already sorted instead of adding a Sort node. Partial on
+-- deleted_at IS NULL because that is exactly the rows the endpoint reads, which
+-- keeps the index small and lets it satisfy the filter too. See DECISIONS.md
+-- for the EXPLAIN ANALYZE before/after.
+CREATE INDEX IF NOT EXISTS posts_creator_published_idx
+  ON posts (creator_id, published_at DESC, post_id)
+  WHERE deleted_at IS NULL;

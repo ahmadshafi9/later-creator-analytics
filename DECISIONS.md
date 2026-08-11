@@ -209,3 +209,51 @@ and SQL (the `stats` CTE). A one-off parity check across all 300 creators
 confirmed the two agree exactly (0 mismatches on all three figures). Sorting uses
 `NULLS LAST` in both directions with `id` as tiebreak (see D3), matching Level 1
 and keeping paging deterministic since handles are not unique.
+
+---
+
+# Level 3 — depth
+
+## L3a — Index: verified with `EXPLAIN ANALYZE`
+
+`GET /creators/:id/posts` filters by `creator_id`, keeps only live rows, and
+orders by `published_at DESC, post_id ASC`. The original `posts_creator_id_idx`
+finds the creator's rows but cannot supply that order, so the planner adds a Sort.
+
+**Index added** (in `src/schema.sql`):
+
+```sql
+CREATE INDEX posts_creator_published_idx
+  ON posts (creator_id, published_at DESC, post_id)
+  WHERE deleted_at IS NULL;
+```
+
+The column order matches the `ORDER BY` exactly, so rows come back pre-sorted; the
+partial predicate `WHERE deleted_at IS NULL` indexes only the rows the endpoint
+reads, keeping it small and letting it satisfy the filter as well.
+
+**Before** — bitmap scan on `creator_id`, then a Sort:
+
+```
+Limit  (actual time=0.302..0.305 rows=25)  Buffers: shared hit=51
+  ->  Sort  (Sort Key: published_at DESC, post_id)  Sort Method: quicksort  Memory: 28kB
+        ->  Bitmap Heap Scan on posts  (rows=49)  Filter: (deleted_at IS NULL)
+              ->  Bitmap Index Scan on posts_creator_id_idx  (Index Cond: creator_id = 'cr_0006')
+Execution Time: 0.324 ms
+```
+
+**After** — Index Only Scan, no Sort node, no heap fetches:
+
+```
+Limit  (actual time=0.029..0.036 rows=25)  Buffers: shared hit=1 read=3
+  ->  Index Only Scan using posts_creator_published_idx on posts  (rows=25)
+        Index Cond: (creator_id = 'cr_0006')  Heap Fetches: 0
+Execution Time: 0.062 ms
+```
+
+The Sort disappears, buffer touches drop from 51 to 4, and the scan is index-only.
+**Honest caveat:** at 7,761 rows both plans are sub-millisecond — the point is the
+plan *shape*. The `Sort` in the "before" plan is `O(n log n)` in the creator's post
+count and its buffer cost grows with the table; on a creator with thousands of
+posts, or under concurrency, removing it is the difference that matters. The win is
+structural, not the 0.26 ms shown here.
