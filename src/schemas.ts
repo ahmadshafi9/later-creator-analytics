@@ -64,14 +64,13 @@ const dateParam = (name: string) =>
     .regex(/^\d{4}-\d{2}-\d{2}$/, `${name} must be a date in YYYY-MM-DD form`)
     .refine((v) => !Number.isNaN(Date.parse(`${v}T00:00:00Z`)), `${name} must be a valid date`);
 
-export const timeseriesQuery = z
-  .object({
-    from: dateParam('from'),
-    to: dateParam('to'),
-    bucket: z.enum(['day', 'week'], { message: 'bucket must be day or week' }).default('day'),
-  })
-  // YYYY-MM-DD sorts lexically the same as chronologically, so a string compare is safe.
-  .refine((q) => q.from <= q.to, { message: 'from must be on or before to', path: ['from'] });
+// from/to are optional; the route fills a default range when they are omitted
+// and checks from <= to and the bucket-count cap after resolving them.
+export const timeseriesQuery = z.object({
+  from: dateParam('from').optional(),
+  to: dateParam('to').optional(),
+  bucket: z.enum(['day', 'week'], { message: 'bucket must be day or week' }).default('day'),
+});
 
 export const topQuery = z.object({
   metric: z

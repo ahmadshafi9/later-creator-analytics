@@ -10,6 +10,29 @@ import {
   topCreators,
 } from './repo.js';
 
+/** Throw a 400 the error handler will surface with this message. */
+function badRequest(message: string): never {
+  throw Object.assign(new Error(message), { statusCode: 400, name: 'Bad Request' });
+}
+
+// Timeseries defaults: when from/to are omitted, use the most recent 30 days
+// (UTC). The cap stops an unbounded range from generating a huge response.
+const DEFAULT_TIMESERIES_DAYS = 30;
+const MAX_TIMESERIES_BUCKETS = 1000;
+
+const utcToday = (): string => new Date().toISOString().slice(0, 10);
+
+function shiftDays(date: string, delta: number): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + delta);
+  return d.toISOString().slice(0, 10);
+}
+
+function bucketCount(from: string, to: string, bucket: 'day' | 'week'): number {
+  const days = Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000) + 1;
+  return bucket === 'week' ? Math.ceil(days / 7) + 1 : days;
+}
+
 export function buildApp(): FastifyInstance {
   const app = Fastify({ logger: false });
 
@@ -89,14 +112,26 @@ export function buildApp(): FastifyInstance {
 
   app.get<{ Params: { id: string } }>('/creators/:id/timeseries', async (request, reply) => {
     const q = timeseriesQuery.parse(request.query);
-    const series = await getCreatorTimeseries(request.params.id, q);
+    // Resolve the range (defaulting to the last 30 days) and guard its size.
+    const to = q.to ?? utcToday();
+    const from = q.from ?? shiftDays(to, -(DEFAULT_TIMESERIES_DAYS - 1));
+    if (from > to) badRequest('from must be on or before to');
+    const buckets = bucketCount(from, to, q.bucket);
+    if (buckets > MAX_TIMESERIES_BUCKETS) {
+      badRequest(
+        `range too large: ${buckets} ${q.bucket} buckets requested, maximum is ${MAX_TIMESERIES_BUCKETS}`,
+      );
+    }
+
+    const series = await getCreatorTimeseries(request.params.id, { from, to, bucket: q.bucket });
     if (!series) {
       return reply.status(404).send({
         error: 'Not Found',
         message: `No creator with id '${request.params.id}'`,
       });
     }
-    return { data: series, from: q.from, to: q.to, bucket: q.bucket };
+    // Echo the resolved range so the client knows what it actually got.
+    return { data: series, from, to, bucket: q.bucket };
   });
 
   return app;
