@@ -9,6 +9,7 @@ mess (nulls, duplicates, deleted posts, orphaned references, mixed-offset dates)
 
 - Node.js 20+
 - npm
+- Docker (to run Postgres for Level 2)
 
 ## Setup
 
@@ -23,17 +24,31 @@ To regenerate it (deterministic — everyone gets the same data):
 node generate-data.mjs
 ```
 
+### Database (Level 2)
+
+Start Postgres and load the data:
+
+```bash
+docker run --name a1-pg -e POSTGRES_PASSWORD=dev -p 5432:5432 -d postgres:16
+npm run db:load          # creates the schema and imports the JSON — safe to re-run
+```
+
+The connection string defaults to `postgres://postgres:dev@localhost:5432/postgres`;
+override it with the `DATABASE_URL` environment variable.
+
 ## Running
 
 ```bash
+npm run db:load    # create schema + import JSON into Postgres (idempotent)
 npm start          # starts the server on http://localhost:3000 (override with PORT)
-npm test           # runs the vitest suite
+npm test           # runs the vitest suite (DB tests skip if Postgres is unreachable)
 npm run typecheck  # tsc --noEmit — strict type check (see AI-NOTES.md for why this matters)
 npm run dev        # start with reload on change
 ```
 
-The server loads both JSON files into memory at startup and computes creator
-stats once; the dataset is immutable at runtime.
+The server reads and aggregates from Postgres; every filter, sort, aggregate and
+page is computed in SQL (`src/repo.ts`). `npm run db:load` must have been run
+against a live Postgres first.
 
 ## Endpoints (Level 1)
 
@@ -83,20 +98,30 @@ in [`DECISIONS.md`](./DECISIONS.md). In short:
   when no post is eligible. `postCount`/`totalEngagements` are still reported
   normally in that case (a count of nothing is `0`; an average of nothing is not).
 
-Data cleanup (`src/data.ts`) happens once at load: duplicate `post_id`s collapse
-to the latest `fetched_at` (deletion is sticky), deleted posts are excluded from
-every aggregate, and posts whose `creator_id` references no known creator are
-quarantined and reported at startup.
+The same rules are expressed twice — once in TypeScript (`src/stats.ts`, used by
+the unit tests) and once in SQL (`src/repo.ts`, used by the endpoints). A parity
+check across all 300 creators confirms the two agree exactly on `postCount`,
+`totalEngagements`, and `engagementRate`.
+
+Data cleanup happens once at load (`src/load.ts`, sharing `dedupePosts` with
+`src/data.ts`): duplicate `post_id`s collapse to the latest `fetched_at`
+(deletion is sticky), posts whose `creator_id` references no known creator are
+quarantined before insert so the foreign key never trips, and deleted posts are
+kept as rows but excluded from every aggregate at query time
+(`WHERE deleted_at IS NULL`). Running the loader twice produces no duplicates —
+every row upserts on its primary key.
 
 ## Levels completed
 
 - **Level 1 — Core: complete.** All three endpoints, validation/error handling,
   and engagement-rate tests covering the awkward cases (missing/zero denominator,
   null metrics, creator with no posts). Verified live against the real dataset.
-- **Level 2 — Solid: not started.** The load-time normalisation in `src/data.ts`
-  (dedupe, exclude deleted, reject orphans) is deliberately written to mirror what
-  the SQL layer will do — dedupe becomes `ON CONFLICT`, the deleted/orphan filters
-  become a `WHERE` — so porting it is translation, not redesign.
+- **Level 2 — Solid: complete.** Data lives in Postgres behind a real schema
+  (types, `PRIMARY KEY`, `FOREIGN KEY`, `CHECK`, `NOT NULL`). The loader is
+  idempotent (`ON CONFLICT ... DO UPDATE`). All filtering, sorting, pagination,
+  and aggregation for the Level 1 endpoints run in SQL — the full dataset is
+  never pulled into JavaScript to be sliced. Verified: loader run twice yields
+  identical row counts, and SQL vs. in-memory parity holds for all 300 creators.
 - **Level 3 / Level 4: not started.**
 
 ## Project layout
@@ -104,13 +129,17 @@ quarantined and reported at startup.
 ```
 src/
   types.ts      JSON record shapes
-  stats.ts      D1/D2/D3 engagement rules — the only file that knows the rules
-  data.ts       load, dedupe, drop deleted, quarantine orphans
+  stats.ts      D1/D2/D3 engagement rules in TypeScript (unit-tested)
+  data.ts       in-memory load + dedupePosts (shared with the DB loader)
   schemas.ts    Zod query validation
+  schema.sql    Postgres schema: types + constraints + index
+  db.ts         pg connection pool
+  load.ts       idempotent loader (schema + upsert), reused by the DB tests
+  repo.ts       the SQL behind the endpoints — filter/sort/paginate/aggregate
   app.ts        Fastify routes + error handler
   server.ts     entrypoint
-  stats.test.ts unit tests for the engagement rules
-  api.test.ts   endpoint tests against the real dataset
+  stats.test.ts unit tests for the engagement rules (no DB)
+  api.test.ts   endpoint tests against Postgres (skip if unreachable)
 creators.json, posts.json, generate-data.mjs   dataset + generator
 DECISIONS.md    data problems found and how they were handled
 AI-NOTES.md     which AI tools were used and where the AI was wrong
