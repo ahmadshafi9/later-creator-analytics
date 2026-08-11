@@ -94,4 +94,33 @@ describe.skipIf(!dbUp)('API over Postgres', () => {
       expect(body.data).toHaveLength(25);
     });
   });
+
+  describe('timeseries (Level 3)', () => {
+    it('404s for an unknown creator', async () => {
+      expect((await get('/creators/cr_9999/timeseries?from=2026-07-01&to=2026-07-07')).statusCode).toBe(404);
+    });
+
+    it('400s on a bad bucket and on a missing range', async () => {
+      expect((await get('/creators/cr_0006/timeseries?from=2026-07-01&to=2026-07-07&bucket=hour')).statusCode).toBe(400);
+      expect((await get('/creators/cr_0006/timeseries?from=2026-07-01')).statusCode).toBe(400);
+      expect((await get('/creators/cr_0006/timeseries?from=2026-07-08&to=2026-07-01')).statusCode).toBe(400);
+    });
+
+    it('includes every day in the range, even days with no posts', async () => {
+      const body = (await get('/creators/cr_0006/timeseries?from=2026-07-01&to=2026-07-10&bucket=day')).json();
+      expect(body.data).toHaveLength(10); // 10 calendar days, gap-filled
+      expect(body.data[0].date).toBe('2026-07-01');
+      expect(body.data.at(-1).date).toBe('2026-07-10');
+      // Every bucket is a non-negative integer; a chart with missing days is a bug.
+      expect(body.data.every((d: { engagements: number }) => Number.isInteger(d.engagements) && d.engagements >= 0)).toBe(true);
+      expect(body.data.some((d: { engagements: number }) => d.engagements === 0)).toBe(true);
+    });
+
+    it('buckets by week when asked', async () => {
+      const body = (await get('/creators/cr_0006/timeseries?from=2026-06-01&to=2026-07-31&bucket=week')).json();
+      expect(body.bucket).toBe('week');
+      expect(body.data.length).toBeLessThan(20); // weeks, not ~60 days
+      expect(body.data.every((d: { engagements: number }) => Number.isInteger(d.engagements))).toBe(true);
+    });
+  });
 });

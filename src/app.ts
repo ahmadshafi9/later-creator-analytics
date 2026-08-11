@@ -1,7 +1,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import { ZodError } from 'zod';
-import { listCreatorsQuery, paginationQuery } from './schemas.js';
-import { listCreators, getCreator, getCreatorPosts } from './repo.js';
+import { listCreatorsQuery, paginationQuery, timeseriesQuery } from './schemas.js';
+import { listCreators, getCreator, getCreatorPosts, getCreatorTimeseries } from './repo.js';
 
 export function buildApp(): FastifyInstance {
   const app = Fastify({ logger: false });
@@ -66,6 +66,18 @@ export function buildApp(): FastifyInstance {
       total: result.total,
       totalPages: Math.ceil(result.total / q.pageSize),
     };
+  });
+
+  app.get<{ Params: { id: string } }>('/creators/:id/timeseries', async (request, reply) => {
+    const q = timeseriesQuery.parse(request.query);
+    const series = await getCreatorTimeseries(request.params.id, q);
+    if (!series) {
+      return reply.status(404).send({
+        error: 'Not Found',
+        message: `No creator with id '${request.params.id}'`,
+      });
+    }
+    return { data: series, from: q.from, to: q.to, bucket: q.bucket };
   });
 
   return app;

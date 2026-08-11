@@ -17,7 +17,13 @@
 
 import { query } from './db.js';
 import type { Creator, Post } from './types.js';
-import type { ListCreatorsQuery, PaginationQuery } from './schemas.js';
+import type { ListCreatorsQuery, PaginationQuery, TimeseriesQuery } from './schemas.js';
+
+/** Per-post engagement (D1/D4): sum of the non-negative likes/comments/saves. */
+const POST_ENGAGEMENTS = `
+  (CASE WHEN p.likes    >= 0 THEN p.likes    ELSE 0 END) +
+  (CASE WHEN p.comments >= 0 THEN p.comments ELSE 0 END) +
+  (CASE WHEN p.saves    >= 0 THEN p.saves    ELSE 0 END)`;
 
 export interface CreatorRow extends Creator {
   postCount: number;
@@ -119,4 +125,57 @@ export async function getCreatorPosts(
 
   const total = rows.length > 0 ? rows[0].full_count : 0;
   return { data: rows.map(stripCount) as Post[], total };
+}
+
+export interface TimeseriesBucket {
+  date: string;
+  engagements: number;
+}
+
+/**
+ * Engagement grouped into UTC day or week buckets between `from` and `to`,
+ * inclusive. Every bucket in the range appears even with no posts (engagements
+ * 0): a left join from generate_series onto the aggregated posts fills the gaps
+ * in SQL, so the caller never has to stitch missing days. Weeks are ISO
+ * (Monday-start), the unit Postgres date_trunc('week', ...) uses.
+ *
+ * Returns null when the creator id is unknown (route answers 404).
+ */
+export async function getCreatorTimeseries(
+  id: string,
+  q: TimeseriesQuery,
+): Promise<TimeseriesBucket[] | null> {
+  const exists = await query<{ one: number }>(`SELECT 1 AS one FROM creators WHERE id = $1`, [id]);
+  if (exists.rowCount === 0) return null;
+
+  const unit = q.bucket; // 'day' | 'week' — validated enum, safe to interpolate
+  const step = q.bucket === 'week' ? '1 week' : '1 day';
+
+  const { rows } = await query<TimeseriesBucket>(
+    `WITH params AS (SELECT $2::date AS from_d, $3::date AS to_d),
+     buckets AS (
+       SELECT generate_series(
+         date_trunc('${unit}', (SELECT from_d FROM params)::timestamp),
+         date_trunc('${unit}', (SELECT to_d   FROM params)::timestamp),
+         interval '${step}'
+       ) AS bucket
+     ),
+     eng AS (
+       SELECT date_trunc('${unit}', p.published_at AT TIME ZONE 'UTC') AS bucket,
+              SUM(${POST_ENGAGEMENTS}) AS engagements
+       FROM posts p, params
+       WHERE p.creator_id = $1
+         AND p.deleted_at IS NULL
+         AND (p.published_at AT TIME ZONE 'UTC') >= params.from_d
+         AND (p.published_at AT TIME ZONE 'UTC') <  params.to_d + interval '1 day'
+       GROUP BY 1
+     )
+     SELECT to_char(b.bucket, 'YYYY-MM-DD') AS date,
+            COALESCE(e.engagements, 0)::int AS engagements
+     FROM buckets b
+     LEFT JOIN eng e ON e.bucket = b.bucket
+     ORDER BY b.bucket`,
+    [id, q.from, q.to],
+  );
+  return rows;
 }

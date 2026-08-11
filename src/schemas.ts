@@ -50,5 +50,37 @@ export const paginationQuery = z.object({
     .default(25),
 });
 
+/** A calendar date, e.g. 2026-07-01. Rejects malformed and impossible dates. */
+const dateParam = (name: string) =>
+  z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, `${name} must be a date in YYYY-MM-DD form`)
+    .refine((v) => !Number.isNaN(Date.parse(`${v}T00:00:00Z`)), `${name} must be a valid date`);
+
+export const timeseriesQuery = z
+  .object({
+    from: dateParam('from'),
+    to: dateParam('to'),
+    bucket: z.enum(['day', 'week'], { message: 'bucket must be day or week' }).default('day'),
+  })
+  // YYYY-MM-DD sorts lexically the same as chronologically, so a string compare is safe.
+  .refine((q) => q.from <= q.to, { message: 'from must be on or before to', path: ['from'] });
+
+export const topQuery = z.object({
+  metric: z
+    .enum(['engagementRate', 'totalEngagements', 'postCount', 'followers'], {
+      message: 'metric must be one of: engagementRate, totalEngagements, postCount, followers',
+    })
+    .default('engagementRate'),
+  limit: intParam('limit')
+    .refine((n) => n >= 1, 'limit must be 1 or greater')
+    .transform((n) => Math.min(n, 100))
+    .default(10),
+  // A creator must have at least this many posts to be ranked. See DECISIONS.md.
+  minPosts: intParam('minPosts').refine((n) => n >= 0, 'minPosts must be zero or greater').default(1),
+});
+
 export type ListCreatorsQuery = z.infer<typeof listCreatorsQuery>;
 export type PaginationQuery = z.infer<typeof paginationQuery>;
+export type TimeseriesQuery = z.infer<typeof timeseriesQuery>;
+export type TopQuery = z.infer<typeof topQuery>;
