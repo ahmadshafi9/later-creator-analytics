@@ -34,6 +34,10 @@ describe('postEngagements', () => {
   it('ignores negative metrics from bad upstream corrections', () => {
     expect(postEngagements(post({ likes: -400 }))).toBe(50);
   });
+
+  it('is zero when every metric is missing', () => {
+    expect(postEngagements(post({ likes: null, comments: null, saves: null }))).toBe(0);
+  });
 });
 
 describe('postEngagementRate', () => {
@@ -53,6 +57,10 @@ describe('postEngagementRate', () => {
 
   it('is null when a metric is unknown, so a partial sum is never divided (D1)', () => {
     expect(postEngagementRate(post({ likes: null }))).toBeNull();
+  });
+
+  it('is null when a metric is negative (D4 treats it like unknown)', () => {
+    expect(postEngagementRate(post({ likes: -5 }))).toBeNull();
   });
 });
 
