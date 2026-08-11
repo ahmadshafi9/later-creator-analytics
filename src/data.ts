@@ -28,6 +28,26 @@ export function instant(iso: string): number {
   return Date.parse(iso);
 }
 
+/**
+ * Collapse duplicate post_ids to one row each. The snapshot with the latest
+ * fetched_at wins, but deletion is monotonic: once a post is taken down it stays
+ * down, even if a later snapshot omits the flag. Deleted rows are KEPT in the
+ * result (the DB loader needs them); callers that build aggregates filter them.
+ */
+export function dedupePosts(rawPosts: Post[]): Post[] {
+  const bestByPostId = new Map<string, Post>();
+  for (const post of rawPosts) {
+    const existing = bestByPostId.get(post.post_id);
+    if (!existing || instant(post.fetched_at) > instant(existing.fetched_at)) {
+      const deleted_at = post.deleted_at ?? existing?.deleted_at ?? null;
+      bestByPostId.set(post.post_id, { ...post, deleted_at });
+    } else if (post.deleted_at && !existing.deleted_at) {
+      bestByPostId.set(post.post_id, { ...existing, deleted_at: post.deleted_at });
+    }
+  }
+  return [...bestByPostId.values()];
+}
+
 export function loadData(creatorsPath: string, postsPath: string): Dataset {
   const creators = readJson<Creator[]>(creatorsPath);
   const rawPosts = readJson<Post[]>(postsPath);
@@ -35,24 +55,12 @@ export function loadData(creatorsPath: string, postsPath: string): Dataset {
   const creatorsById = new Map(creators.map((c) => [c.id, c]));
   const rejected: { post_id: string; reason: string }[] = [];
 
-  // Deduplicate: the snapshot with the latest fetched_at wins.
-  const bestByPostId = new Map<string, Post>();
-  for (const post of rawPosts) {
-    const existing = bestByPostId.get(post.post_id);
-    if (!existing || instant(post.fetched_at) > instant(existing.fetched_at)) {
-      // Deletion is monotonic: once taken down, a post stays down even if a
-      // later snapshot omits the flag.
-      const deleted_at = post.deleted_at ?? existing?.deleted_at ?? null;
-      bestByPostId.set(post.post_id, { ...post, deleted_at });
-    } else if (post.deleted_at && !existing.deleted_at) {
-      bestByPostId.set(post.post_id, { ...existing, deleted_at: post.deleted_at });
-    }
-  }
+  const bestByPostId = dedupePosts(rawPosts);
 
   const postsByCreator = new Map<string, Post[]>();
   for (const creator of creators) postsByCreator.set(creator.id, []);
 
-  for (const post of bestByPostId.values()) {
+  for (const post of bestByPostId) {
     if (post.deleted_at !== null) continue;
     const bucket = postsByCreator.get(post.creator_id);
     if (!bucket) {
