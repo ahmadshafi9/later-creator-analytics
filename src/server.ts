@@ -1,13 +1,17 @@
 import { buildApp } from './app.js';
-import { loadData } from './data.js';
+import { closePool } from './db.js';
 
-const data = loadData('creators.json', 'posts.json');
-const app = buildApp(data);
+const app = buildApp();
 const port = Number(process.env.PORT ?? 3000);
 
 app.listen({ port, host: '0.0.0.0' }).then(() => {
   console.log(`listening on http://localhost:${port}`);
-  if (data.rejected.length) {
-    console.warn(`skipped ${data.rejected.length} posts with an unknown creator_id`);
-  }
 });
+
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, async () => {
+    await app.close();
+    await closePool();
+    process.exit(0);
+  });
+}
