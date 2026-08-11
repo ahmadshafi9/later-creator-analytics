@@ -5,7 +5,7 @@
  * gives the API layer nothing to decide for itself.
  */
 
-import type { Creator, Post, CreatorStats } from './types.js';
+import type { Post, CreatorStats } from './types.js';
 
 /**
  * A metric is usable when it is a real, non-negative number.
@@ -93,9 +93,4 @@ export function computeCreatorStats(posts: Post[]): CreatorStats {
     totalEngagements,
     engagementRate: rateCount === 0 ? null : rateSum / rateCount,
   };
-}
-
-/** Attach stats to a creator for the API response. */
-export function withStats(creator: Creator, posts: Post[]) {
-  return { ...creator, ...computeCreatorStats(posts) };
 }
