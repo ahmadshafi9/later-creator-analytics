@@ -17,7 +17,7 @@
 
 import { query } from './db.js';
 import type { Creator, Post } from './types.js';
-import type { ListCreatorsQuery, PaginationQuery, TimeseriesQuery } from './schemas.js';
+import type { ListCreatorsQuery, PaginationQuery, TimeseriesQuery, TopQuery } from './schemas.js';
 
 /** Per-post engagement (D1/D4): sum of the non-negative likes/comments/saves. */
 const POST_ENGAGEMENTS = `
@@ -92,6 +92,40 @@ export async function listCreators(
 
   const total = rows.length > 0 ? rows[0].full_count : 0;
   return { data: rows.map(stripCount) as CreatorRow[], total };
+}
+
+const TOP_METRIC_EXPR: Record<TopQuery['metric'], string> = {
+  engagementRate: '"engagementRate"',
+  totalEngagements: '"totalEngagements"',
+  postCount: '"postCount"',
+  followers: 'follower_count',
+};
+
+/**
+ * Ranking for GET /creators/top. Orders by the requested metric, descending.
+ *
+ * Tie-break (documented in DECISIONS.md): after the metric, more posts wins
+ * (postCount DESC) as the larger, more trustworthy sample, then id ASC so the
+ * result is fully deterministic. `minPosts` (default 1) keeps a creator with a
+ * tiny sample from topping the rate ranking on a single lucky post; set
+ * minPosts=0 to allow them.
+ *
+ * For engagementRate, creators with no computable rate (D3) are excluded rather
+ * than sorted last — an unmeasurable creator is not a ranked one.
+ */
+export async function topCreators(q: TopQuery): Promise<CreatorRow[]> {
+  const metricExpr = TOP_METRIC_EXPR[q.metric];
+  const nullFilter = q.metric === 'engagementRate' ? 'AND "engagementRate" IS NOT NULL' : '';
+
+  const { rows } = await query<CreatorRow>(
+    `${STATS_CTE}
+     SELECT * FROM stats
+     WHERE "postCount" >= $1 ${nullFilter}
+     ORDER BY ${metricExpr} DESC NULLS LAST, "postCount" DESC, id ASC
+     LIMIT $2`,
+    [q.minPosts, q.limit],
+  );
+  return rows;
 }
 
 export async function getCreator(id: string): Promise<CreatorRow | null> {

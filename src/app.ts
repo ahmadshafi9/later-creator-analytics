@@ -1,7 +1,13 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import { ZodError } from 'zod';
-import { listCreatorsQuery, paginationQuery, timeseriesQuery } from './schemas.js';
-import { listCreators, getCreator, getCreatorPosts, getCreatorTimeseries } from './repo.js';
+import { listCreatorsQuery, paginationQuery, timeseriesQuery, topQuery } from './schemas.js';
+import {
+  listCreators,
+  getCreator,
+  getCreatorPosts,
+  getCreatorTimeseries,
+  topCreators,
+} from './repo.js';
 
 export function buildApp(): FastifyInstance {
   const app = Fastify({ logger: false });
@@ -37,6 +43,13 @@ export function buildApp(): FastifyInstance {
       total,
       totalPages: Math.ceil(total / q.pageSize),
     };
+  });
+
+  // Static route: find-my-way matches this ahead of /creators/:id.
+  app.get('/creators/top', async (request) => {
+    const q = topQuery.parse(request.query);
+    const data = await topCreators(q);
+    return { data, metric: q.metric, limit: q.limit, minPosts: q.minPosts };
   });
 
   app.get<{ Params: { id: string } }>('/creators/:id', async (request, reply) => {

@@ -123,4 +123,36 @@ describe.skipIf(!dbUp)('API over Postgres', () => {
       expect(body.data.every((d: { engagements: number }) => Number.isInteger(d.engagements))).toBe(true);
     });
   });
+
+  describe('ranking /creators/top (Level 3)', () => {
+    it('does not collide with /creators/:id', async () => {
+      // 'top' must hit the ranking route, not be looked up as a creator id.
+      const res = await get('/creators/top?limit=3');
+      expect(res.statusCode).toBe(200);
+      expect(res.json().metric).toBe('engagementRate');
+    });
+
+    it('ranks by engagementRate desc, excludes null rates, respects limit', async () => {
+      const body = (await get('/creators/top?metric=engagementRate&limit=10')).json();
+      expect(body.data).toHaveLength(10);
+      const rates = body.data.map((c: { engagementRate: number | null }) => c.engagementRate);
+      expect(rates.every((r: number | null) => r !== null)).toBe(true);
+      expect(rates).toEqual([...rates].sort((a: number, b: number) => b - a));
+    });
+
+    it('ranks by a different metric when asked', async () => {
+      const body = (await get('/creators/top?metric=postCount&limit=5')).json();
+      const counts = body.data.map((c: { postCount: number }) => c.postCount);
+      expect(counts).toEqual([...counts].sort((a: number, b: number) => b - a));
+    });
+
+    it('minPosts filters out small-sample creators', async () => {
+      const body = (await get('/creators/top?metric=engagementRate&minPosts=20&limit=50')).json();
+      expect(body.data.every((c: { postCount: number }) => c.postCount >= 20)).toBe(true);
+    });
+
+    it('400s on an unknown metric', async () => {
+      expect((await get('/creators/top?metric=vibes')).statusCode).toBe(400);
+    });
+  });
 });

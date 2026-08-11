@@ -257,3 +257,32 @@ plan *shape*. The `Sort` in the "before" plan is `O(n log n)` in the creator's p
 count and its buffer cost grows with the table; on a creator with thousands of
 posts, or under concurrency, removing it is the difference that matters. The win is
 structural, not the 0.26 ms shown here.
+
+## L3b — Ranking `/creators/top`: tie-break and the small-sample question
+
+`GET /creators/top?metric=&limit=&minPosts=` ranks by the requested metric
+(`engagementRate` default; also `totalEngagements`, `postCount`, `followers`).
+
+**Tie-break, in order:**
+
+1. the metric, descending;
+2. `postCount` descending — when two creators tie on the metric, the one with
+   more posts is the more trustworthy sample and ranks first;
+3. `id` ascending — a final, unique key so the ordering is total and paging/repeat
+   requests are deterministic.
+
+**Null handling:** for `engagementRate`, creators with no computable rate (D3) are
+excluded from the ranking entirely, not sorted last. An unmeasurable creator is not
+a ranked one. For `followers`, the single null-follower creator sorts last
+(`NULLS LAST`).
+
+**Should a creator with only two posts be able to reach the top?**
+Not by default. A rate is a mean, and the mean of two posts is dominated by one
+lucky post — a creator with a single 9%-rate post and one more would outrank a
+creator averaging 6% over fifty, which is not the "performing well" the account
+manager is asking about. So `minPosts` defaults to `1` but is meant to be raised;
+`?minPosts=10` asks "who performs well with a real body of work." The guard is a
+parameter rather than a hard-coded floor because the right threshold depends on the
+question — a brand hunting rising micro-creators genuinely wants the small-sample
+tail, and can pass `minPosts=0` to get it. The default is deliberately permissive
+so nothing is hidden silently; the decision is surfaced, not buried.
