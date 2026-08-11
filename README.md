@@ -87,19 +87,28 @@ creator ids return `404`. Response bodies never contain `NaN`, `Infinity`, or
 
 ### `GET /creators/:id/timeseries?from=&to=&bucket=day|week`
 
-Engagement grouped into UTC buckets between `from` and `to` (both required,
-`YYYY-MM-DD`). `bucket` defaults to `day`; `week` is ISO (Monday-start). **Every
-bucket in the range is present, including days with no posts (`engagements: 0`)** —
-the gap-fill is done in SQL with `generate_series`. `404` if the id is unknown.
+Engagement grouped into UTC buckets between `from` and `to` (`YYYY-MM-DD`).
+**Every bucket in the range is present, including days with no posts
+(`engagements: 0`)** — the gap-fill is done in SQL with `generate_series`.
+
+- `from`/`to` are optional. If you leave them out, it uses the **last 30 days**
+  (UTC). The response always echoes the `from`/`to` it actually used.
+- `bucket` defaults to `day`; `week` is ISO (Monday-start).
+- A range asking for more than **1000 buckets** is rejected with `400` (stops one
+  request from returning a huge response). `404` if the id is unknown.
+
 Response: `{ data: [{ date, engagements }], from, to, bucket }`.
 
 ### `GET /creators/top?metric=&limit=&minPosts=`
 
 Ranking. `metric` ∈ `engagementRate` (default) \| `totalEngagements` \|
-`postCount` \| `followers`; `limit` defaults to `10` (capped `100`); `minPosts`
-defaults to `1`. Tie-break: metric desc, then `postCount` desc, then `id`. Creators
-with no computable `engagementRate` are excluded from that ranking. See DECISIONS.md
-(L3b) for the tie-break rationale and the small-sample answer.
+`postCount` \| `followers`; `limit` defaults to `10` (capped `100`). Tie-break:
+metric desc, then `postCount` desc, then `id`.
+
+`minPosts` (default `1`) **only applies to `engagementRate`** — that metric is an
+average, so a two-post creator can top it on one lucky post. The absolute metrics
+(followers, postCount, totalEngagements) ignore `minPosts`. Creators with no
+computable `engagementRate` are excluded from that ranking. See DECISIONS.md (L3b).
 
 ### `GET /creators?cursor=…` (keyset pagination)
 
@@ -136,6 +145,11 @@ quarantined before insert so the foreign key never trips, and deleted posts are
 kept as rows but excluded from every aggregate at query time
 (`WHERE deleted_at IS NULL`). Running the loader twice produces no duplicates —
 every row upserts on its primary key.
+
+Each endpoint is **one SQL query, one round trip** — including `/posts` and
+`/timeseries`, which return whether the creator exists in the same query as the
+data, so an unknown creator (404), a creator with no posts (`200` + empty), and a
+page past the end (`200` + empty) are all told apart without a second lookup.
 
 ## Levels completed
 
@@ -230,14 +244,14 @@ promotion on this same CI job.
 ```
 src/
   types.ts      JSON record shapes
-  stats.ts      D1/D2/D3 engagement rules in TypeScript (unit-tested)
-  data.ts       in-memory load + dedupePosts (shared with the DB loader)
+  stats.ts      engagement rules in TypeScript (unit-tested reference)
+  data.ts       dedupePosts (dedupe + sticky-delete), shared with the loader
   schemas.ts    Zod query validation
-  schema.sql    Postgres schema: types + constraints + index
+  schema.sql    Postgres schema: types + constraints + indexes
   db.ts         pg connection pool
   load.ts       idempotent loader (schema + upsert), reused by the DB tests
   repo.ts       the SQL behind the endpoints — filter/sort/paginate/aggregate
-  app.ts        Fastify routes + error handler
+  app.ts        Fastify routes, error handler, timeseries range resolution
   server.ts     entrypoint
   stats.test.ts unit tests for the engagement rules (no DB)
   api.test.ts   endpoint tests against Postgres (skip if unreachable)

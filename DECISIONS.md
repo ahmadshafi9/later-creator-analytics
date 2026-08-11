@@ -277,15 +277,19 @@ a ranked one. For `followers`, the single null-follower creator sorts last
 (`NULLS LAST`).
 
 **Should a creator with only two posts be able to reach the top?**
-Not by default. A rate is a mean, and the mean of two posts is dominated by one
-lucky post — a creator with a single 9%-rate post and one more would outrank a
-creator averaging 6% over fifty, which is not the "performing well" the account
-manager is asking about. So `minPosts` defaults to `1` but is meant to be raised;
-`?minPosts=10` asks "who performs well with a real body of work." The guard is a
-parameter rather than a hard-coded floor because the right threshold depends on the
-question — a brand hunting rising micro-creators genuinely wants the small-sample
-tail, and can pass `minPosts=0` to get it. The default is deliberately permissive
-so nothing is hidden silently; the decision is surfaced, not buried.
+Not on the rate ranking. A rate is a mean, and the mean of two posts is dominated
+by one lucky post — a single 9%-rate post plus one more would outrank a creator
+averaging 6% over fifty, which is not the "performing well" an account manager
+means. So `minPosts` (default `1`) trims tiny samples and can be raised
+(`?minPosts=10` = "who performs well with a real body of work") or set to `0` to
+include the small-sample tail. It is a parameter, not a hidden floor, so the choice
+is visible.
+
+**`minPosts` applies only to `engagementRate`.** The other metrics — `followers`,
+`postCount`, `totalEngagements` — are absolute totals, not averages, so a small
+post count is not a reliability problem for them. Filtering a followers ranking by
+post count would wrongly drop a big-audience creator who rarely posts. So for those
+metrics `minPosts` is ignored.
 
 ## L3c — Cursor pagination and what offset gets wrong
 
@@ -318,3 +322,23 @@ shift that boundary, so no unseen row is skipped and no seen row reappears.
 `id` and ignores `sort`/`dir`/`page`. Offset mode is kept for the arbitrary-sort
 list endpoint; cursor mode is the right tool when a client pages straight through a
 changing set.
+
+## L3d — Timeseries: default range, size cap, and one query
+
+**Default range.** `from` and `to` are optional. When they are left out the
+endpoint uses the **most recent 30 days** (UTC). The response always echoes the
+`from`/`to` it actually used, so the client is never guessing which window it got.
+
+**Size cap.** A range is rejected with `400` if it would produce more than **1000
+buckets**. Without this, `from=2000-01-01&to=2100-01-01&bucket=day` would generate
+~36,500 rows in one response — an easy way to hurt the server. 1000 comfortably
+covers any real chart (about three years of days, or twenty of weeks).
+
+**Bucketing.** Times are bucketed in **UTC**; weeks are ISO (Monday-start).
+Boundary weeks are partial — the first and last week count only the days inside
+`[from, to]`, not the whole calendar week.
+
+**One query.** Existence, gap-filled buckets, and the sums are a single SQL query.
+Creator existence rides on every bucket row, so an unknown creator (`404`) is told
+apart from a real creator with a flat, all-zero chart without a second lookup. The
+same one-query rule holds for `/posts`.

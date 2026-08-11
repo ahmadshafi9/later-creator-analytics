@@ -58,11 +58,35 @@ once a `< 500` status is confirmed. `src/app.ts` carries a comment at that line 
 the cast is not "simplified" back into the bug. Both checks are now clean: 20
 tests pass **and** the typecheck is silent.
 
-## What I would want to understand better before shipping
+## What a review pass caught (and I fixed)
 
-- The Level 2 port: `src/data.ts` does the dedupe / deleted / orphan work in JS
-  today, and I want to be sure the SQL version (`ON CONFLICT` + a `WHERE`) produces
-  byte-identical aggregates before I trust it — especially the "deletion is sticky"
-  rule, which has zero triggering rows in this dataset and is therefore untested by
-  the data itself.
-- _[the exact planner behaviour behind any index I add in Level 3, once I add one]_
+After the build I did a review of my own diff. Three things were worth changing:
+
+- **`minPosts` was applied to every ranking metric.** It only makes sense for
+  `engagementRate` (an average a tiny sample can skew) — applying it to a
+  *followers* ranking would drop a big-audience creator who rarely posts. Now it
+  only affects the rate.
+- **The timeseries range was unbounded.** A huge `from`/`to` could generate tens
+  of thousands of rows in one response. I added a default range (last 30 days) and
+  a hard cap (1000 buckets → `400`).
+- **Dead code.** The old in-memory `loadData` was left over from Level 1 after the
+  move to SQL. Removed, keeping only the `dedupePosts` rule the loader still uses.
+
+I also collapsed `/posts` and `/timeseries` to one SQL query each (existence +
+data together) and grew the tests to cover these decisions, the awkward data
+cases, and the error paths.
+
+## What I verified rather than assumed
+
+- **SQL matches the TypeScript rules** — a parity check over all 300 creators
+  agreed exactly on every figure, so the SQL `stats` CTE and `stats.ts` cannot
+  quietly drift apart.
+- **The single-creator query does not scan every post** — `EXPLAIN` shows Postgres
+  pushes the `id` filter into the aggregate (index-only scan over one creator).
+
+## What I would still want to understand better
+
+- The "deletion is sticky" rule has zero triggering rows in this dataset, so the
+  data itself never tests it; only the unit tests do.
+- Whether the container's Postgres collation orders `handle` exactly like the old
+  JS sort — internally consistent now (all SQL), but I have not proven byte parity.
