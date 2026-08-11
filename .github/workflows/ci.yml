@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Cancel superseded runs on the same ref so a busy PR doesn't queue stale jobs.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    # A real Postgres, so the integration tests that skip locally (no DB) are
+    # forced to run here — CI is where the SQL path is actually exercised.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: dev
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgres://postgres:dev@localhost:5432/postgres
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Load data twice (loader must be idempotent)
+        run: |
+          npm run db:load
+          second="$(npm run db:load 2>&1)"
+          echo "$second"
+          # A second load must not change the row count. The loader reports it.
+          echo "$second" | grep -q "7761 posts" || { echo "::error::idempotency check failed — second load changed the row count"; exit 1; }
+
+      - name: Test
+        run: npm test

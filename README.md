@@ -204,6 +204,27 @@ timestamp). The failure to avoid is a *silently* stale value that a user mistake
 for live — so the contract should state the freshness window rather than imply
 real-time.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request:
+
+1. `npm ci` against the committed lockfile,
+2. `npm run typecheck` (strict `tsc`),
+3. `npm run db:load` **twice** against a Postgres service container, failing the
+   build if the second load changes the row count (idempotency is enforced, not
+   just claimed),
+4. `npm test`.
+
+The integration tests skip locally when no database is reachable; CI provides a
+real Postgres, so the SQL path is always exercised there. Node is pinned to 20
+(`.nvmrc`, `engines`).
+
+**Deployment (CD) is intentionally not included** — there is no target environment
+for this exercise, so a deploy pipeline would be dead weight. If one were needed,
+the shape is small: build/push a container that runs `npm start`, run
+`npm run db:load` as a release step against the managed database, and gate the
+promotion on this same CI job.
+
 ## Project layout
 
 ```
