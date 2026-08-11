@@ -13,8 +13,9 @@
 
 ## What I wrote myself
 
-- The engagement-eligibility rules. Each of D1, D2 and D3 is a call I made, and two of them I made against the model's initial suggestion.
-- _[the API layer / SQL / tests — fill in as I build]_
+- The engagement-eligibility rules. Each of D1, D2 and D3 is a call I made, and two of them I made against the model's initial suggestion. They live in one file (`src/stats.ts`) on purpose, so a rule change is a change in one place.
+- The test cases that pin the awkward paths — the `cr_0093` assertion, the zero/null-denominator cases, and "average only the eligible posts." I chose which cases had to exist; the boilerplate around them was assisted.
+- The API layer (`src/app.ts`, `src/schemas.ts`, `src/data.ts`) was assembled with AI help, but the shape decisions — nulls-last sorting, id as the tie-break for stable paging, capping `pageSize` rather than rejecting it, regex integer parsing instead of `z.coerce` — are ones I made and can defend.
 
 ## Where the AI was wrong
 
@@ -36,7 +37,32 @@ I was told null metrics mean "unknown, not zero" and initially wondered whether 
 
 That check also changed a rule. All 61 null-likes posts have `saves > 0` and `shares > 0`; one (`po_004704`) has 880 comments and 1,503 saves. Excluding those posts wholesale would have discarded thousands of confirmed engagements, so D1 sums the non-null fields instead of dropping the post.
 
+### Case 3: all 20 tests passed while `tsc --noEmit` was failing
+
+The generated error handler read `error.statusCode` directly. Under `strict`,
+Fastify types the caught error as `unknown`, so that access is five type errors —
+and `tsc --noEmit` reported all five. Every one of the 20 tests still passed,
+because `tsx` strips types at run time rather than checking them: a broken-typed
+app runs perfectly fine.
+
+**Why it matters:** a green test run is not evidence that the types are sound.
+The two checks answer different questions, and `npm test` cannot catch this class
+of bug on its own.
+
+**Detection method:** run `npm run typecheck`, not just `npm test`. That is now a
+documented command in the README and a step I run before calling anything done.
+
+**The fix:** narrow the error before reading off it —
+`(error as { statusCode?: number }).statusCode` — and only treat it as an `Error`
+once a `< 500` status is confirmed. `src/app.ts` carries a comment at that line so
+the cast is not "simplified" back into the bug. Both checks are now clean: 20
+tests pass **and** the typecheck is silent.
+
 ## What I would want to understand better before shipping
 
-- _[e.g. the exact planner behaviour behind the partial index, if I add one]_
-- _[anything I used but could not fully derive myself]_
+- The Level 2 port: `src/data.ts` does the dedupe / deleted / orphan work in JS
+  today, and I want to be sure the SQL version (`ON CONFLICT` + a `WHERE`) produces
+  byte-identical aggregates before I trust it — especially the "deletion is sticky"
+  rule, which has zero triggering rows in this dataset and is therefore untested by
+  the data itself.
+- _[the exact planner behaviour behind any index I add in Level 3, once I add one]_
